@@ -1,6 +1,7 @@
 # Part A — Network & emulation (Georgescu Mihai)
 
-Files: `topo.py` (Mininet topology), `static_flows.sh` (flows for static mode).
+Files: `topo.py` (Mininet topology), `static_flows.sh` (flows for static mode),
+`link_failure.sh` (cuts the primary link during a run).
 
 ## Topology
 
@@ -81,7 +82,31 @@ sudo python3 topology/topo.py --mode reactive     # start Ryu first (controller/
 Both open the Mininet CLI (try `h1 ping srv`, `exit` to stop). The
 measurement scripts use the same network through `create_net(mode)`.
 
-## After the midterm
+## Link failure
 
-`link_failure.sh`: takes the s1–s2 link down in the middle of a run, to
+`link_failure.sh` cuts the primary link s1–s2 in the middle of a run, to
 measure how long failover mode needs to move traffic to the backup path.
+
+```bash
+# terminal 1
+sudo python3 topology/topo.py --mode static       # then: h1 ping -i 0.1 srv
+# terminal 2
+sudo bash topology/link_failure.sh 5      # wait 5 s, then cut (default 20 s)
+sudo bash topology/link_failure.sh restore        # bring the link back up
+```
+
+It prints the exact time of the cut (`date +%s.%N`, Unix seconds), so it
+can be matched against ping timestamps (`ping -D`). The switch interfaces
+live in the root namespace, so the script works from a normal terminal.
+
+- **Why both ends** (`s1-eth4` and `s2-eth1`): a real cable cut breaks the
+  link for both switches. Taking both interfaces down makes each switch
+  see its own port go down (`ovs-ofctl -O OpenFlow13 show` reports
+  `PORT_DOWN` / `LINK_DOWN` on s1 port 4 and s2 port 1), so the
+  controller gets a port-down event from both sides.
+- **Why static mode does not recover**: the rules from `static_flows.sh`
+  still say "to srv → port 4" on s1, but port 4 is dead, so every packet
+  is dropped. There is no controller to notice the failure and install
+  the backup path through s3, which has no rules at all. In our test the
+  pings stopped at the cut, none came back while the link was down, and
+  they returned at once after `restore`.
