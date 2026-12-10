@@ -65,8 +65,50 @@ switch s1 connected, table-miss installed
   With 5 Mbit/s load reactive averaged 46 ms vs 35 ms static, with large
   spikes in one run; 3 runs are too few to call this a real difference.
 
-## After the midterm
+## Failover
 
-`failover_app.py`: reactive + listens for **port-down** events. When a
-primary link (s1–s2 or s2–s4) goes down, it deletes the flows and installs
-the **backup path s1 → s3 → s4** instead.
+File: `failover_app.py`, start with `ryu-manager controller/failover_app.py`
+(topology: `sudo python3 topology/topo.py --mode failover`).
+
+It is the reactive app (it subclasses `ReactiveApp`) plus a handler for
+**port-status** events:
+
+1. Normal operation is exactly like reactive mode, on `PRIMARY_PATH`.
+2. A switch reports a port change. The app treats it as **down** if the
+   reason is DELETE or the `LINK_DOWN` bit is set in the port state
+   (`ip link set ... down` arrives as MODIFY with that bit, not as DELETE).
+3. If the port is on the primary path (s1 port 4, s2 port 1/2, s4 port 1),
+   the app switches to `BACKUP_PATH` (s1 → s3 → s4):
+   - deletes all IPv4 rules on s1, s2, s4 (the table-miss stays);
+   - **immediately installs the backup rules for all four destinations**
+     on s1, s3, s4.
+4. This happens **only once**: a cut link is seen from both ends (s1 port 4
+   and s2 port 1), and the later events are only logged.
+
+**Why install the backup proactively?** After the delete, waiting for
+packet-ins would make every flow pay the controller round trip again, and
+packets would be lost in the meantime. We already know the backup path, so
+we install it straight away. The gap is then only detection plus one batch
+of FlowMods (≈ 1 lost ping at `-i 0.1` in our test).
+
+### Log lines
+
+```
+23:41:05.696 installed path to 10.0.0.100 (packet-in from s1): s1->port 4, s2->port 2, s4->port 3
+23:41:10.698 port down detected: s1 port 4
+23:41:10.699 backup installed on s1, s3, s4 for 10.0.0.100, 10.0.0.1, 10.0.0.2, 10.0.0.3
+23:41:10.700 port down detected: s2 port 1
+```
+- `port down detected: sN port P`: a primary-path port went down (with time).
+- `backup installed ...`: the switch to the backup path is done. Comparing
+  this time with the `DOWN at` time printed by `topology/link_failure.sh`
+  gives the controller's reaction time (cut at 10.695, backup installed at
+  10.699, so ≈ 4 ms here).
+- More `port down` lines appear when Mininet stops. They are harmless.
+
+### Test result
+
+`h1 ping -i 0.1 srv` + `sudo bash topology/link_failure.sh 5`: RTT ≈ 25–45 ms
+before the cut, **1 ping lost**, then ≈ 70 ms on the backup path
+(theory 2 × (1+15+15+1) = 64 ms). After the cut, `dump-flows s3` shows the
+four backup rules and s2 has only its table-miss.
