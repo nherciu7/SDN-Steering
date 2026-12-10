@@ -10,6 +10,7 @@ For every group (mode, bulk, fail):
 Output (results/plots/):
   E1 (no failure):  rtt.png, first_packet_delay.png, throughput.png
   E2 (link cut):    failover_time.png, ping_timeline.png (one failover run)
+  Table for the report: results/kpi_table.csv (mean +- 95% CI of every KPI)
 """
 import csv
 import math
@@ -25,6 +26,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CSV = os.path.join(REPO, 'results', 'summary.csv')
 RAW = os.path.join(REPO, 'results', 'raw')
 PLOTS = os.path.join(REPO, 'results', 'plots')
+TABLE = os.path.join(REPO, 'results', 'kpi_table.csv')
+KPIS = ['rtt_avg', 'rtt_min', 'rtt_max', 'loss_pct', 'first_packet_delay_ms',
+        'throughput_mbps', 'failover_time_ms']
 MODES = ['static', 'reactive', 'failover']
 BULK_LABEL = {0: 'no bulk load', 1: 'bulk 5 Mbit/s'}
 BULK_COLOR = {0: '#4C78A8', 1: '#F58518'}  # blue / orange
@@ -134,6 +138,21 @@ def timeline_chart():
     print('Saved', os.path.join(PLOTS, 'ping_timeline.png'))
 
 
+def kpi_table(rows):
+    """Mean +- 95% CI of every KPI for every group, one line each."""
+    groups = sorted({(r['mode'], int(r['bulk']), int(r['fail'])) for r in rows})
+    with open(TABLE, 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['mode', 'bulk', 'fail', 'kpi', 'n_runs', 'mean', 'ci95'])
+        for mode, bulk, fail in groups:
+            for kpi in KPIS:
+                vals = per_run_values(rows, kpi, mode, bulk, fail)
+                if vals:  # e.g. no throughput without bulk load
+                    mean, ci = mean_ci(vals)
+                    w.writerow([mode, bulk, fail, kpi, len(vals), round(mean, 2), round(ci, 2)])
+    print('Saved', TABLE)
+
+
 def main():
     rows = list(csv.DictReader(open(CSV)))
     os.makedirs(PLOTS, exist_ok=True)
@@ -147,6 +166,7 @@ def main():
               'iperf3 UDP throughput h3 -> srv (E1)', 'throughput.png', bulks=(1,))
     failover_chart(rows)
     timeline_chart()
+    kpi_table(rows)
 
 
 if __name__ == '__main__':
