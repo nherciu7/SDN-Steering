@@ -2,17 +2,19 @@
 """One measurement run (part C).
 
 Usage (needs root, Mininet requires it):
-    sudo python3 measurement/run_test.py --mode static --bulk 1 --rep 1 --duration 30
+    sudo python3 measurement/run_test.py --mode failover --bulk 0 --fail 1 --rep 1 --duration 60
 
 What it does:
   1. cleans Mininet leftovers (mn -c)
-  2. reactive mode: starts the Ryu controller (log -> controller.log)
+  2. reactive/failover mode: starts the Ryu app (log -> controller.log)
   3. builds the network with create_net(mode) from topology/topo.py
   4. starts an iperf3 server on srv
   5. h1 and h2 ping srv every 0.2 s for <duration> seconds
      (bulk=1: at the same time h3 sends 5 Mbit/s UDP to srv with iperf3)
+     (fail=1: ping every 0.1 s with timestamps (-D), and link_failure.sh
+      cuts the s1-s2 link 20 s after the pings start -> failure.txt)
   6. stops everything and cleans up again
-All output goes to results/raw/<mode>_bulk<b>_rep<r>/.
+All output goes to results/raw/<mode>_bulk<b>_fail<f>_rep<r>/.
 """
 import argparse
 import os
@@ -28,17 +30,19 @@ sys.path.insert(0, os.path.join(REPO, 'topology'))
 from topo import create_net  # provided by part A (topology/topo.py)
 
 SRV_IP = '10.0.0.100'
-PING_INTERVAL = 0.2
+FAIL_AT = 20  # seconds after the pings start when the s1-s2 link is cut
+# Ryu app for each controller mode (static mode has no controller).
+RYU_APP = {'reactive': 'reactive_app.py', 'failover': 'failover_app.py'}
 
 
-def start_ryu(run_dir):
+def start_ryu(run_dir, app):
     """Start ryu-manager in the background, logging to controller.log.
     Ryu is installed for the normal user (not root), so we run it as the
     user who called sudo."""
     user = os.environ.get('SUDO_USER', 'mininet')
     ryu = shutil.which('ryu-manager') or os.path.expanduser('~%s/.local/bin/ryu-manager' % user)
     log = open(os.path.join(run_dir, 'controller.log'), 'w')
-    cmd = ['sudo', '-u', user, ryu, os.path.join(REPO, 'controller', 'reactive_app.py')]
+    cmd = ['sudo', '-u', user, ryu, os.path.join(REPO, 'controller', app)]
     # start_new_session: sudo + ryu-manager get their own process group,
     # so at the end we can stop both together (see stop_ryu).
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
@@ -59,8 +63,9 @@ def stop_ryu(proc):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--mode', choices=['static', 'reactive'], required=True)
+    p.add_argument('--mode', choices=['static', 'reactive', 'failover'], required=True)
     p.add_argument('--bulk', type=int, choices=[0, 1], required=True)
+    p.add_argument('--fail', type=int, choices=[0, 1], default=0)
     p.add_argument('--rep', type=int, required=True)
     p.add_argument('--duration', type=int, default=30)
     a = p.parse_args()
@@ -68,16 +73,17 @@ def main():
     if os.geteuid() != 0:
         sys.exit('Run with sudo: sudo python3 measurement/run_test.py ...')
 
-    run_dir = os.path.join(REPO, 'results', 'raw', '%s_bulk%d_rep%d' % (a.mode, a.bulk, a.rep))
+    name = '%s_bulk%d_fail%d_rep%d' % (a.mode, a.bulk, a.fail, a.rep)
+    run_dir = os.path.join(REPO, 'results', 'raw', name)
     os.makedirs(run_dir, exist_ok=True)
-    print('*** Run %s_bulk%d_rep%d, %d s -> %s' % (a.mode, a.bulk, a.rep, a.duration, run_dir))
+    print('*** Run %s, %d s -> %s' % (name, a.duration, run_dir))
 
     # Clean leftovers from older runs (do this BEFORE Ryu: mn -c kills ryu-manager).
     subprocess.call(['mn', '-c'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    ryu = start_ryu(run_dir) if a.mode == 'reactive' else None
-    net = create_net(a.mode)
-    if a.mode == 'reactive':
+    ryu = start_ryu(run_dir, RYU_APP[a.mode]) if a.mode in RYU_APP else None
+    net = create_net(a.mode)  # topo.py accepts 'failover' (same network as reactive)
+    if ryu:
         net.waitConnected()  # wait until all switches talk to the controller
 
     h1, h2, h3, srv = net.get('h1', 'h2', 'h3', 'srv')
@@ -90,12 +96,22 @@ def main():
     time.sleep(1)
 
     # NO warm-up traffic: the very first ping is our first-packet delay sample.
-    count = int(a.duration / PING_INTERVAL)
+    # With a link failure: ping faster (finer failover time) and print a
+    # Unix timestamp on every line (-D) to match against the failure time.
+    interval = 0.1 if a.fail else 0.2
+    count = int(a.duration / interval)
+    ping_cmd = ['ping', '-i', str(interval), '-c', str(count)] + (['-D'] if a.fail else [])
     procs = []
     for h in (h1, h2):
         out = open(os.path.join(run_dir, 'ping_%s.txt' % h.name), 'w')
-        procs.append(h.popen(['ping', '-i', str(PING_INTERVAL), '-c', str(count), SRV_IP],
-                             stdout=out, stderr=subprocess.STDOUT))
+        procs.append(h.popen(ping_cmd + [SRV_IP], stdout=out, stderr=subprocess.STDOUT))
+    if a.fail:
+        # Started together with the pings, from the root namespace (where the
+        # switch interfaces are). It prints the exact time of the cut.
+        out = open(os.path.join(run_dir, 'failure.txt'), 'w')
+        procs.append(subprocess.Popen(
+            ['bash', os.path.join(REPO, 'topology', 'link_failure.sh'), str(FAIL_AT)],
+            stdout=out, stderr=subprocess.STDOUT))
     if a.bulk == 1:
         out = open(os.path.join(run_dir, 'iperf.json'), 'w')
         procs.append(h3.popen(['iperf3', '-c', SRV_IP, '-u', '-b', '5M',

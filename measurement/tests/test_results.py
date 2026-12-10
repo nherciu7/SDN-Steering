@@ -20,12 +20,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MEASUREMENT = os.path.dirname(HERE)
 REPO = os.path.dirname(MEASUREMENT)
 sys.path.insert(0, MEASUREMENT)
-from parse_results import parse_iperf, parse_ping
+from parse_results import failover_time, parse_iperf, parse_ping, parse_ping_times
 
 SUMMARY = os.path.join(REPO, 'results', 'summary.csv')
 
 # Limits for the quality gates.
-EXPECTED_ROWS = 2 * 2 * 3 * 2    # modes x loads x repetitions x hosts (h1, h2)
+MODES = ('static', 'reactive', 'failover')
+REPS = 5
+# (E1: 3 modes x 2 loads + E2: 3 modes) x repetitions x hosts (h1, h2)
+EXPECTED_ROWS = (3 * 2 + 3) * REPS * 2
 THEORY_MIN_RTT = 24.0            # 2 x (1 + 5 + 5 + 1) ms on the primary path
 MAX_MIN_RTT = 30.0               # the fastest ping must stay close to theory
 MAX_LOSS = 1.0                   # % packet loss allowed
@@ -40,7 +43,8 @@ def read_summary():
 
 
 def run_name(row):
-    return '%s_bulk%s_rep%s %s' % (row['mode'], row['bulk'], row['rep'], row['host'])  # noqa: UP031
+    return '%s_bulk%s_fail%s_rep%s %s' % (  # noqa: UP031
+        row['mode'], row['bulk'], row['fail'], row['rep'], row['host'])
 
 
 def average(values):
@@ -79,6 +83,32 @@ def test_parse_ping_reads_packet_loss(tmp_path):
     assert loss == 75.0
 
 
+# Failover gap: replies with -D timestamps, link cut at t = 10.0 s.
+def write_timed_ping(path, seqs):
+    # one reply every 0.1 s, RTT 25 ms; only the seqs in the list are received
+    path.write_text(''.join(
+        '[%.3f] 64 bytes from 10.0.0.100: icmp_seq=%d ttl=64 time=25.0 ms\n'  # noqa: UP031
+        % (s * 0.1 + 0.025, s) for s in seqs))
+
+
+def test_failover_time_counts_missing_pings(tmp_path):
+    path = tmp_path / 'ping_h1.txt'
+    write_timed_ping(path, [s for s in range(1, 200) if s not in (100, 101, 102)])
+    assert failover_time(parse_ping_times(str(path)), 10.0) == (300, 'yes')
+
+
+def test_failover_time_no_recovery(tmp_path):
+    path = tmp_path / 'ping_h1.txt'
+    write_timed_ping(path, range(1, 100))  # replies stop at the cut
+    assert failover_time(parse_ping_times(str(path)), 10.0) == ('', 'no')
+
+
+def test_failover_time_ignores_loss_before_cut(tmp_path):
+    path = tmp_path / 'ping_h1.txt'
+    write_timed_ping(path, [s for s in range(1, 200) if s not in (30, 100)])
+    assert failover_time(parse_ping_times(str(path)), 10.0) == (100, 'yes')
+
+
 def test_parse_iperf_missing_file_gives_empty(tmp_path):
     assert parse_iperf(str(tmp_path / 'iperf.json')) == ''
 
@@ -112,23 +142,34 @@ def test_parse_iperf_new_format(tmp_path):
 def test_summary_has_every_run():
     rows = read_summary()
     assert len(rows) == EXPECTED_ROWS
-    for mode in ('static', 'reactive'):
-        for bulk in ('0', '1'):
-            for rep in ('1', '2', '3'):
+    for mode in MODES:
+        for bulk, fail in (('0', '0'), ('1', '0'), ('0', '1')):  # E1, E1, E2
+            for rep in range(1, REPS + 1):
                 hosts = [r['host'] for r in rows
-                         if (r['mode'], r['bulk'], r['rep']) == (mode, bulk, rep)]
+                         if (r['mode'], r['bulk'], r['fail'], r['rep'])
+                         == (mode, bulk, fail, str(rep))]
                 assert sorted(hosts) == ['h1', 'h2'], \
-                    'missing run {}_bulk{}_rep{}'.format(mode, bulk, rep)  # noqa: UP032
+                    'missing run {}_bulk{}_fail{}_rep{}'.format(mode, bulk, fail, rep)  # noqa: UP032
 
 
 def test_no_packet_loss():
+    # Only without a link failure: with the cut, losing pings is the point.
     for row in read_summary():
-        assert float(row['loss_pct']) <= MAX_LOSS, run_name(row)
+        if row['fail'] == '0':
+            assert float(row['loss_pct']) <= MAX_LOSS, run_name(row)
+
+
+def test_only_failover_recovers():
+    for row in read_summary():
+        if row['fail'] == '1':
+            expected = 'yes' if row['mode'] == 'failover' else 'no'
+            assert row['recovered'] == expected, run_name(row)
 
 
 def test_min_rtt_matches_link_delays():
     # No ping can be faster than the link delays; the fastest one should
     # be close to them. If not, the emulated network is not what we built.
+    # (With a failure the run starts on the primary path, so this still holds.)
     for row in read_summary():
         assert THEORY_MIN_RTT <= float(row['rtt_min']) <= MAX_MIN_RTT, run_name(row)
 
@@ -146,7 +187,7 @@ def test_reactive_first_packet_pays_controller_cost():
 
     def delays(mode):
         return [float(r['first_packet_delay_ms']) for r in rows
-                if r['mode'] == mode and r['bulk'] == '0']
+                if r['mode'] == mode and r['first_packet_delay_ms'] != '']
 
     static = average(delays('static'))
     reactive = average(delays('reactive'))
