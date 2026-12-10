@@ -119,9 +119,11 @@ def main():
                               stdout=out, stderr=subprocess.STDOUT))
 
     # Wait for pings (and iperf3) to finish; kill anything stuck after a margin.
+    # 30 s margin: under load the VM can delay replies by up to ~10 s, and
+    # ping waits for them before it prints its summary line.
     for proc in procs:
         try:
-            proc.wait(timeout=a.duration + 15)
+            proc.wait(timeout=a.duration + 30)
         except subprocess.TimeoutExpired:
             proc.kill()
 
